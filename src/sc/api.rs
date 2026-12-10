@@ -34,7 +34,19 @@ impl ScClient {
     pub fn new() -> Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
-            .redirect(reqwest::redirect::Policy::limited(10))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    attempt.error("too many redirects")
+                } else if attempt.previous().iter().any(|u| u.scheme() == "https")
+                    && attempt.url().scheme() != "https"
+                {
+                    attempt.error("refusing HTTPS to HTTP redirect downgrade")
+                } else {
+                    attempt.follow()
+                }
+            }))
+            .tcp_nodelay(true)
+            .http2_adaptive_window(true)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
             .build()
@@ -157,18 +169,34 @@ impl ScClient {
                     .filter(|t| t.is_stub())
                     .map(|t| t.id)
                     .collect();
+                // Hydrate chunks concurrently (bounded, order preserved) instead
+                // of one round-trip per chunk for large sets.
                 let mut fetched = Vec::new();
-                for chunk in stub_ids.chunks(HYDRATE_CHUNK) {
-                    let ids = chunk
-                        .iter()
-                        .map(u64::to_string)
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let mut part: Vec<Track> = self
-                        .get_json(&format!("{API_BASE}/tracks"), &[("ids", &ids)])
-                        .await
-                        .context("could not load playlist tracks")?;
-                    fetched.append(&mut part);
+                {
+                    use futures::StreamExt;
+                    let chunks: Vec<String> = stub_ids
+                        .chunks(HYDRATE_CHUNK)
+                        .map(|chunk| {
+                            chunk
+                                .iter()
+                                .map(u64::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .collect();
+                    let mut inflight = futures::stream::iter(chunks)
+                        .map(|ids| async move {
+                            self.get_json::<Vec<Track>>(
+                                &format!("{API_BASE}/tracks"),
+                                &[("ids", &ids)],
+                            )
+                            .await
+                        })
+                        .buffered(4);
+                    while let Some(part) = inflight.next().await {
+                        let mut part = part.context("could not load playlist tracks")?;
+                        fetched.append(&mut part);
+                    }
                 }
                 let (tracks, skipped) = hydrate_and_split(pl.tracks, fetched);
                 let set_title = pl
@@ -205,6 +233,9 @@ impl ScClient {
         check_playable(track)?;
         let tc =
             pick_transcoding(track, choice).ok_or_else(|| anyhow!("no downloadable stream"))?;
+        if !is_trusted_sc_url(&tc.url) {
+            bail!("untrusted transcoding URL host");
+        }
         let codec = Codec::from_mime(&tc.format.mime_type)
             .ok_or_else(|| anyhow!("unknown stream codec {}", tc.format.mime_type))?;
         let mut query: Vec<(&str, &str)> = Vec::new();
@@ -215,12 +246,34 @@ impl ScClient {
             .get_json(&tc.url, &query)
             .await
             .context("could not get stream URL")?;
+        if !resp.url.starts_with("https://") {
+            bail!("non-HTTPS stream URL returned by API");
+        }
         // ffmpeg handles HLS playlists and progressive files alike.
         Ok(StreamInfo {
             url: resp.url,
             codec,
         })
     }
+}
+
+/// True if `url` is an HTTPS URL on a SoundCloud-owned domain (safe to attach
+/// `client_id` / `track_authorization` to).
+fn is_trusted_sc_url(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "soundcloud.com"
+        || host.ends_with(".soundcloud.com")
+        || host.ends_with(".sndcdn.com")
+        || host.ends_with(".soundcloud.cloud")
 }
 
 fn strip_query(url: &str) -> &str {
@@ -732,5 +785,17 @@ mod tests {
             "soundcloud.com"
         );
         assert!(host_of("not a url").is_err());
+    }
+
+    #[test]
+    fn trusted_sc_url_check() {
+        assert!(is_trusted_sc_url(
+            "https://api-v2.soundcloud.com/media/soundcloud:tracks:1/abc/stream/hls"
+        ));
+        assert!(is_trusted_sc_url("https://cf-media.sndcdn.com/track.mp3"));
+        assert!(!is_trusted_sc_url("http://api-v2.soundcloud.com/media"));
+        assert!(!is_trusted_sc_url("https://soundcloud.com.evil.example/x"));
+        assert!(!is_trusted_sc_url("https://127.0.0.1/media"));
+        assert!(!is_trusted_sc_url("file:///etc/passwd"));
     }
 }
