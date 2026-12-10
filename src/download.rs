@@ -302,7 +302,13 @@ async fn fetch_cover(url: &str, part: &Path) -> Option<PathBuf> {
     let (data, ext) = match hit {
         Some(v) => v,
         None => {
-            let resp = COVER_HTTP.get(url).send().await.ok()?.error_for_status().ok()?;
+            let resp = COVER_HTTP
+                .get(url)
+                .send()
+                .await
+                .ok()?
+                .error_for_status()
+                .ok()?;
             let data = resp.bytes().await.ok()?;
             if data.len() > MAX_COVER_BYTES {
                 return None;
@@ -403,7 +409,10 @@ fn parse_hls_playlist(text: &str, base: &Url) -> Result<HlsParts> {
                 || rest.starts_with("EXT-X-BYTERANGE")
                 || rest.starts_with("EXT-X-DISCONTINUITY")
             {
-                bail!("unsupported HLS feature: {}", rest.split(':').next().unwrap_or(rest));
+                bail!(
+                    "unsupported HLS feature: {}",
+                    rest.split(':').next().unwrap_or(rest)
+                );
             }
             if let Some(map) = rest.strip_prefix("EXT-X-MAP:") {
                 let uri = map
@@ -439,10 +448,7 @@ fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
 }
 
 /// GET one part with retries; verifies status and (for ranged) the exact span.
-async fn fetch_part(
-    url: &str,
-    range: Option<(u64, u64)>,
-) -> Result<(Vec<u8>, Option<u64>)> {
+async fn fetch_part(url: &str, range: Option<(u64, u64)>) -> Result<(Vec<u8>, Option<u64>)> {
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 0..SEGMENT_ATTEMPTS {
         if attempt > 0 {
@@ -472,7 +478,11 @@ async fn fetch_part(
                     .and_then(parse_content_range)
                     .context("missing/invalid Content-Range")?;
                 if (cr.0, cr.1) != (s, e) {
-                    bail!("Content-Range mismatch: got {}-{}, wanted {s}-{e}", cr.0, cr.1);
+                    bail!(
+                        "Content-Range mismatch: got {}-{}, wanted {s}-{e}",
+                        cr.0,
+                        cr.1
+                    );
                 }
             }
             Ok((resp.bytes().await?.to_vec(), total))
@@ -498,11 +508,7 @@ async fn fetch_part(
 /// segments/chunks concurrently but writing strictly in order (bounded memory:
 /// at most `segment_concurrency()` parts in flight). On any error `dest` is
 /// removed and the caller is expected to fall back to ffmpeg over the network.
-pub async fn fetch_media(
-    url: &str,
-    dest: &Path,
-    progress: impl Fn(f32) + Send,
-) -> Result<()> {
+pub async fn fetch_media(url: &str, dest: &Path, progress: impl Fn(f32) + Send) -> Result<()> {
     if !is_network(url) {
         bail!("not a network URL");
     }
@@ -514,38 +520,26 @@ pub async fn fetch_media(
     result
 }
 
-async fn fetch_media_inner(
-    url: &str,
-    dest: &Path,
-    progress: &(impl Fn(f32) + Send),
-) -> Result<()> {
+async fn fetch_media_inner(url: &str, dest: &Path, progress: &(impl Fn(f32) + Send)) -> Result<()> {
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         tokio::fs::create_dir_all(parent).await?;
     }
-    // HEAD first: learn type/length/range-support without downloading a body
-    // we would only throw away. If HEAD is refused we bail to the fallback.
-    let head = MEDIA_HTTP
-        .head(url)
-        .timeout(SEGMENT_TIMEOUT)
-        .send()
-        .await?
-        .error_for_status()?;
-    let final_url = head.url().clone();
-    let ctype = head
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let looks_hls = ctype.contains("mpegurl")
-        || final_url.path().to_ascii_lowercase().ends_with(".m3u8");
-    if looks_hls {
+    // SoundCloud's CDN rejects HEAD (405), so probe with GET:
+    // - a `.m3u8` path is fetched as a playlist directly;
+    // - anything else gets a 1-byte Range probe. A 206 answer gives the total
+    //   size for chunked fetching; a 200 answer means no Range support, and
+    //   that very response is streamed to disk (nothing wasted). A playlist
+    //   served at a non-.m3u8 path is recognised by its content type and
+    //   likewise left to ffmpeg.
+    let parsed = Url::parse(url).context("invalid media URL")?;
+    if parsed.path().to_ascii_lowercase().ends_with(".m3u8") {
         let resp = MEDIA_HTTP
-            .get(final_url.clone())
+            .get(url)
             .timeout(SEGMENT_TIMEOUT)
             .send()
             .await?
             .error_for_status()?;
+        let final_url = resp.url().clone();
         let bytes = resp.bytes().await?;
         if bytes.len() > MAX_PLAYLIST_BYTES {
             bail!("playlist too large");
@@ -553,12 +547,35 @@ async fn fetch_media_inner(
         let text = String::from_utf8(bytes.to_vec()).context("playlist is not text")?;
         return fetch_hls(&text, &final_url, dest, progress).await;
     }
-    let accepts_ranges = head
+    let resp = MEDIA_HTTP
+        .get(url)
+        .header(reqwest::header::RANGE, "bytes=0-0")
+        .timeout(SEGMENT_TIMEOUT)
+        .send()
+        .await?;
+    let ctype = resp
         .headers()
-        .get(reqwest::header::ACCEPT_RANGES)
+        .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.to_ascii_lowercase().contains("bytes"));
-    fetch_progressive(url, accepts_ranges, head.content_length(), dest, progress).await
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ctype.contains("mpegurl") {
+        bail!("HLS playlist at non-.m3u8 URL");
+    }
+    if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        let total = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range)
+            .and_then(|(_, _, t)| t)
+            .context("206 without a usable Content-Range")?;
+        fetch_ranged(url, total, dest, progress).await
+    } else {
+        let resp = resp.error_for_status()?;
+        let total = resp.content_length().context("no usable length")?;
+        stream_body(resp, total, dest, progress).await
+    }
 }
 
 async fn fetch_hls(
@@ -595,74 +612,85 @@ async fn fetch_hls(
     Ok(())
 }
 
-async fn fetch_progressive(
+/// Progressive file with Range support (total known from the probe):
+/// fetch it as concurrent byte-range chunks, written strictly in order.
+async fn fetch_ranged(
     url: &str,
-    accepts_ranges: bool,
-    len: Option<u64>,
+    total: u64,
     dest: &Path,
     progress: &(impl Fn(f32) + Send),
 ) -> Result<()> {
-    match (accepts_ranges, len) {
-        (true, Some(total)) if total > 0 && total <= MAX_MEDIA_BYTES => {
-            let url = url.to_string();
-            let conc = segment_concurrency();
-            let n_chunks = conc.min(((total - 1) / (1024 * 1024) + 1) as usize).max(1);
-            let chunk = total.div_ceil(n_chunks as u64).max(1);
-            let ranges: Vec<(u64, u64)> = (0..n_chunks)
-                .map(|i| (i as u64 * chunk, ((i as u64 + 1) * chunk - 1).min(total - 1)))
-                .filter(|(s, e)| s <= e)
-                .collect();
-            let mut file = tokio::fs::File::create(dest).await?;
-            let mut written: u64 = 0;
-            let mut inflight = futures::stream::iter(ranges)
-                .map(|(s, e)| {
-                    let url = url.clone();
-                    async move {
-                        let (b, t) = fetch_part(&url, Some((s, e))).await?;
-                        if t.is_some_and(|t| t != total) {
-                            bail!("total size changed between chunks");
-                        }
-                        Ok::<Vec<u8>, anyhow::Error>(b)
-                    }
-                })
-                .buffered(conc);
-            while let Some(part) = inflight.next().await {
-                let data = part?;
-                file.write_all(&data).await?;
-                written += data.len() as u64;
-                progress(written as f32 / total as f32);
-            }
-            file.flush().await?;
-            if written != total {
-                bail!("downloaded {written} of {total} bytes");
-            }
-            Ok(())
-        }
-        (_, Some(total)) if total <= MAX_MEDIA_BYTES => {
-            // No Range support: one streamed download (still frees ffmpeg from
-            // the network path and honours the size cap while streaming).
-            let mut file = tokio::fs::File::create(dest).await?;
-            let mut resp = MEDIA_HTTP
-                .get(url)
-                // Total-body timeout (not per-segment): this is one whole file.
-                .timeout(Duration::from_secs(600))
-                .send()
-                .await?
-                .error_for_status()?;
-            let mut written: u64 = 0;
-            while let Some(chunk) = resp.chunk().await? {
-                written += chunk.len() as u64;
-                if written > MAX_MEDIA_BYTES {
-                    bail!("media exceeds size cap");
-                }
-                file.write_all(&chunk).await?;
-                progress(written as f32 / total as f32);
-            }
-            file.flush().await?;
-            Ok(())
-        }
-        _ => bail!("unsupported progressive response (no usable length)"),
+    if total == 0 || total > MAX_MEDIA_BYTES {
+        bail!("unusable total size {total}");
     }
+    {
+        let url = url.to_string();
+        let conc = segment_concurrency();
+        let n_chunks = conc.min(((total - 1) / (1024 * 1024) + 1) as usize).max(1);
+        let chunk = total.div_ceil(n_chunks as u64).max(1);
+        let ranges: Vec<(u64, u64)> = (0..n_chunks)
+            .map(|i| {
+                (
+                    i as u64 * chunk,
+                    ((i as u64 + 1) * chunk - 1).min(total - 1),
+                )
+            })
+            .filter(|(s, e)| s <= e)
+            .collect();
+        let mut file = tokio::fs::File::create(dest).await?;
+        let mut written: u64 = 0;
+        let mut inflight = futures::stream::iter(ranges)
+            .map(|(s, e)| {
+                let url = url.clone();
+                async move {
+                    let (b, t) = fetch_part(&url, Some((s, e))).await?;
+                    if t.is_some_and(|t| t != total) {
+                        bail!("total size changed between chunks");
+                    }
+                    Ok::<Vec<u8>, anyhow::Error>(b)
+                }
+            })
+            .buffered(conc);
+        while let Some(part) = inflight.next().await {
+            let data = part?;
+            file.write_all(&data).await?;
+            written += data.len() as u64;
+            progress(written as f32 / total as f32);
+        }
+        file.flush().await?;
+        if written != total {
+            bail!("downloaded {written} of {total} bytes");
+        }
+        Ok(())
+    }
+}
+
+/// No Range support: stream the (already in-flight probe) response to disk,
+/// honouring the size cap while streaming and verifying the byte count.
+async fn stream_body(
+    mut resp: reqwest::Response,
+    total: u64,
+    dest: &Path,
+    progress: &(impl Fn(f32) + Send),
+) -> Result<()> {
+    if total == 0 || total > MAX_MEDIA_BYTES {
+        bail!("unusable total size {total}");
+    }
+    let mut file = tokio::fs::File::create(dest).await?;
+    let mut written: u64 = 0;
+    while let Some(chunk) = resp.chunk().await? {
+        written += chunk.len() as u64;
+        if written > MAX_MEDIA_BYTES {
+            bail!("media exceeds size cap");
+        }
+        file.write_all(&chunk).await?;
+        progress(written as f32 / total as f32);
+    }
+    file.flush().await?;
+    if written != total {
+        bail!("downloaded {written} of {total} bytes");
+    }
+    Ok(())
 }
 
 pub async fn run(
@@ -863,7 +891,9 @@ mod tests {
 
     #[test]
     fn hls_playlist_parsing() {
-        let base: Url = "https://cdn.example.com/a/b/playlist.m3u8?sig=1".parse().unwrap();
+        let base: Url = "https://cdn.example.com/a/b/playlist.m3u8?sig=1"
+            .parse()
+            .unwrap();
         let text = "#EXTM3U\n#EXT-X-VERSION:7\n\
             #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:10,\nseg0.m4s\n\
             #EXTINF:10,\nhttps://cdn.example.com/a/b/seg1.m4s?x=2\n#EXT-X-ENDLIST\n";

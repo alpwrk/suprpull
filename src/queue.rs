@@ -167,17 +167,21 @@ async fn run_job(
     let track_for_enrich = job.track.clone();
     let enrich_fut = async move {
         match mb {
-            Some(mb) => mb
-                .enrich(meta_sc, &track_for_enrich, set.is_some())
-                .await
-                .0,
+            Some(mb) => mb.enrich(meta_sc, &track_for_enrich, set.is_some()).await.0,
             None => meta_fallback,
         }
     };
-    let download_fut = download::fetch_media(&stream.url, &media_path, move |p| {
-        progress_media(p * 0.9)
-    });
+    let download_fut =
+        download::fetch_media(&stream.url, &media_path, move |p| progress_media(p * 0.9));
     let (meta, media_res) = tokio::join!(enrich_fut, download_fut);
+    if let Err(e) = &media_res
+        && std::env::var_os("SUPRPULL_DEBUG").is_some()
+    {
+        eprintln!(
+            "job {}: fast media fetch failed ({e:#}); falling back to ffmpeg network fetch",
+            job.id
+        );
+    }
     let local_media = media_res.is_ok();
 
     let spec = DownloadSpec {

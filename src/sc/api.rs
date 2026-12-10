@@ -182,8 +182,7 @@ impl ScClient {
                         })
                         .buffered(4);
                     while let Some(part) = inflight.next().await {
-                        let mut part =
-                            part.context("could not load playlist tracks")?;
+                        let mut part = part.context("could not load playlist tracks")?;
                         fetched.append(&mut part);
                     }
                 }

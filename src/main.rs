@@ -133,7 +133,9 @@ async fn run_cli(args: &[String]) -> Result<()> {
                     "opus" => FormatChoice::Opus,
                     "mp3" => FormatChoice::Mp3,
                     "convert_mp3" => FormatChoice::ConvertMp3,
-                    other => anyhow::bail!("unknown format {other:?} (best|aac|opus|mp3|convert_mp3)"),
+                    other => {
+                        anyhow::bail!("unknown format {other:?} (best|aac|opus|mp3|convert_mp3)")
+                    }
                 });
             }
             "--concurrency" => {
@@ -176,7 +178,11 @@ async fn run_cli(args: &[String]) -> Result<()> {
     let total = jobs.len();
     println!(
         "resolved {:?} ({} tracks, {} skipped) in {resolve_s:.2}s; concurrency={}, metadata_lookup={}",
-        item.title, total, item.skipped.len(), cfg.concurrency, cfg.metadata_lookup
+        item.title,
+        total,
+        item.skipped.len(),
+        cfg.concurrency,
+        cfg.metadata_lookup
     );
     for (title, reason) in &item.skipped {
         println!("skipped {title:?}: {reason}");
@@ -196,7 +202,11 @@ async fn run_cli(args: &[String]) -> Result<()> {
                 done += 1;
                 let sz = std::fs::metadata(&e.path).map(|m| m.len()).unwrap_or(0);
                 bytes += sz;
-                println!("[{:+.1}s] done  job {id} {} ({sz} bytes)", t0.elapsed().as_secs_f64(), e.path.display());
+                println!(
+                    "[{:+.1}s] done  job {id} {} ({sz} bytes)",
+                    t0.elapsed().as_secs_f64(),
+                    e.path.display()
+                );
             }
             QueueEvent::Failed(id, e) => {
                 failed += 1;
