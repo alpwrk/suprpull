@@ -40,6 +40,19 @@ Run `suprpull` (or `cargo run --release` in the clone).
 
 Paste a link and press Enter, then choose a format in the popup.
 
+For scripts/benchmarks there is a non-interactive mode using the same
+pipeline as the TUI:
+
+```sh
+suprpull --cli <url> [--out DIR] [--format best|aac|opus|mp3|convert_mp3]
+                     [--concurrency N] [--no-metadata]
+```
+
+`SUPRPULL_SEGMENT_CONCURRENCY` (1–32, default 8) tunes how many HLS
+segments / file chunks of one track are fetched in parallel; `SUPRPULL_DEBUG=1`
+prints when a track falls back to the plain ffmpeg fetch. See
+[BENCHMARKS.md](BENCHMARKS.md) for before/after measurements.
+
 | Key | Action |
 |---|---|
 | `Enter` | resolve link / confirm format |
@@ -59,8 +72,13 @@ Paste a link and press Enter, then choose a format in the popup.
 2. Resolves the link via `api-v2.soundcloud.com/resolve` (short links, private links and sets work).
    Set tracks that arrive as stubs are loaded via `/tracks?ids=`.
 3. Skips tracks that are region-blocked or only available as a Go+ preview.
-4. Picks a transcoding (AAC, Opus or MP3), requests the signed stream URL and lets
-   ffmpeg fetch it (HLS or progressive), tagging title/artist/album/track number and cover art.
+4. Picks a transcoding (AAC, Opus or MP3) and requests the signed stream URL. The
+   media is then fetched download-manager style — HLS segments or byte ranges of a
+   progressive file in parallel (bounded), written in order — while the MusicBrainz
+   lookup runs concurrently; ffmpeg finally remuxes/tags the local file with
+   title/artist/album/track number and cover art. Anything the fast fetcher does
+   not recognise (encrypted playlists, byte-range segments, cross-host URLs, …)
+   falls back to ffmpeg fetching over the network as before.
 
 ## Metadata
 

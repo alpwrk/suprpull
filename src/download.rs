@@ -286,8 +286,8 @@ fn image_extension(data: &[u8]) -> Option<&'static str> {
 /// Successfully fetched artwork by URL. Every track of a set usually shares one
 /// cover, so caching avoids re-downloading it per track. Bounded: cleared whole
 /// once it grows past the entry limit (covers are ~100 KB each).
-static COVER_CACHE: LazyLock<Mutex<HashMap<String, (Arc<Vec<u8>>, &'static str)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+type CoverCache = Mutex<HashMap<String, (Arc<Vec<u8>>, &'static str)>>;
+static COVER_CACHE: LazyLock<CoverCache> = LazyLock::new(|| Mutex::new(HashMap::new()));
 const COVER_CACHE_MAX: usize = 64;
 
 /// Download artwork next to `part` (`<part>.cover.<ext>`). `None` if it is missing,
@@ -315,11 +315,15 @@ async fn fetch_cover(url: &str, part: &Path) -> Option<PathBuf> {
             }
             let ext = image_extension(&data)?;
             let data = Arc::new(data.to_vec());
-            let mut cache = COVER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if cache.len() >= COVER_CACHE_MAX {
-                cache.clear();
+            // Only cache reasonably sized artwork (real covers are ~100 KB):
+            // an entry cap alone would not bound memory at the 20 MB max size.
+            if data.len() <= 4 * 1024 * 1024 {
+                let mut cache = COVER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                if cache.len() >= COVER_CACHE_MAX {
+                    cache.clear();
+                }
+                cache.insert(url.to_string(), (data.clone(), ext));
             }
-            cache.insert(url.to_string(), (data.clone(), ext));
             (data, ext)
         }
     };
@@ -465,8 +469,7 @@ async fn fetch_part(url: &str, range: Option<(u64, u64)>) -> Result<(Vec<u8>, Op
                 .get(reqwest::header::CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_content_range)
-                .map(|(_, _, t)| t)
-                .flatten();
+                .and_then(|(_, _, t)| t);
             if let Some((s, e)) = range {
                 if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
                     bail!("server ignored Range request (HTTP {})", resp.status());
@@ -533,16 +536,20 @@ async fn fetch_media_inner(url: &str, dest: &Path, progress: &(impl Fn(f32) + Se
     //   likewise left to ffmpeg.
     let parsed = Url::parse(url).context("invalid media URL")?;
     if parsed.path().to_ascii_lowercase().ends_with(".m3u8") {
-        let resp = MEDIA_HTTP
+        let mut resp = MEDIA_HTTP
             .get(url)
             .timeout(SEGMENT_TIMEOUT)
             .send()
             .await?
             .error_for_status()?;
         let final_url = resp.url().clone();
-        let bytes = resp.bytes().await?;
-        if bytes.len() > MAX_PLAYLIST_BYTES {
-            bail!("playlist too large");
+        // Read with the cap enforced while streaming, not after loading all.
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if bytes.len() + chunk.len() > MAX_PLAYLIST_BYTES {
+                bail!("playlist too large");
+            }
+            bytes.extend_from_slice(&chunk);
         }
         let text = String::from_utf8(bytes.to_vec()).context("playlist is not text")?;
         return fetch_hls(&text, &final_url, dest, progress).await;
@@ -999,6 +1006,69 @@ mod tests {
             "dimensions not set | Could not write header (incorrect codec parameters ?): Invalid argument"
         );
         assert_eq!(ffmpeg_error_message(" \n"), None);
+    }
+
+    /// `fetch_media` against a loopback HTTP server: ranged (206) and
+    /// range-ignoring (200) progressive files must both arrive byte-exact.
+    /// Ignored because it binds a socket: `cargo test -- --ignored fetch_media_loopback`.
+    #[tokio::test]
+    #[ignore = "needs loopback socket"]
+    async fn fetch_media_loopback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let payload: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn({
+            let payload = payload.clone();
+            async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let payload = payload.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let norange = req.contains("/norange.mp3");
+                        let range = req.lines().find_map(|l| {
+                            let v = l.to_ascii_lowercase();
+                            let v = v.strip_prefix("range: bytes=")?.trim();
+                            let (a, b) = v.split_once('-')?;
+                            let b: String = b.chars().take_while(|c| c.is_ascii_digit()).collect();
+                            Some((a.trim().parse().ok()?, b.parse().ok()?))
+                        });
+                        let (status, body, extra) = match range.filter(|_| !norange) {
+                            Some((s, e)) if e < payload.len() => (
+                                "206 Partial Content",
+                                &payload[s..=e],
+                                format!("Content-Range: bytes {s}-{e}/{}\r\n", payload.len()),
+                            ),
+                            _ => ("200 OK", &payload[..], String::new()),
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nContent-Type: audio/mpeg\r\n{extra}\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    });
+                }
+            }
+        });
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp/fetch-media");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["file.mp3", "norange.mp3"] {
+            let dest = dir.join(name);
+            fetch_media(&format!("http://{addr}/{name}"), &dest, |_| {})
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), payload, "{name}");
+        }
+        server.abort();
     }
 
     /// End-to-end with real ffmpeg on locally generated input (no network).
