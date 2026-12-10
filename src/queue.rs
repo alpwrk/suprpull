@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use futures::future::BoxFuture;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::{AbortHandle, JoinHandle};
 
@@ -101,6 +102,75 @@ type ProgressFn = Arc<dyn Fn(f32) + Send + Sync>;
 type Runner =
     Arc<dyn Fn(Job, ProgressFn) -> BoxFuture<'static, Result<HistoryEntry>> + Send + Sync>;
 
+/// In-flight queue-ahead MusicBrainz enrichments, keyed by `JobId`.
+struct MbPrefetch {
+    mb: Arc<MusicBrainz>,
+    /// Keeps at most 2 prefetched jobs queued on the rate limiter at once so
+    /// cancelling pending jobs never wastes rate-limit slots.
+    gate: Arc<Semaphore>,
+    tasks: Mutex<HashMap<JobId, JoinHandle<TrackMeta>>>,
+}
+
+impl MbPrefetch {
+    fn new(mb: Arc<MusicBrainz>) -> Self {
+        Self {
+            mb,
+            gate: Arc::new(Semaphore::new(2)),
+            tasks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn enqueue(&self, job: &Job) {
+        let meta_sc = meta_from_job(job);
+        let in_set = job.album.is_some() && job.track_no.is_some() && job.track_total.is_some();
+        let track = job.track.clone();
+        let mb = self.mb.clone();
+        let gate = self.gate.clone();
+        let handle = tokio::spawn(async move {
+            let Ok(_permit) = gate.acquire_owned().await else {
+                return meta_sc;
+            };
+            mb.enrich(meta_sc, &track, in_set).await.0
+        });
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = tasks.insert(job.id, handle) {
+            old.abort();
+        }
+    }
+
+    fn take(&self, id: JobId) -> Option<JoinHandle<TrackMeta>> {
+        self.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id)
+    }
+
+    fn cancel(&self, id: JobId) {
+        if let Some(h) = self.take(id) {
+            h.abort();
+        }
+    }
+
+    fn cancel_all(&self) {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, h) in tasks.drain() {
+            h.abort();
+        }
+    }
+}
+
+fn meta_from_job(job: &Job) -> TrackMeta {
+    let set = match (&job.album, job.track_no, job.track_total) {
+        (Some(title), Some(number), Some(total)) => Some(SetPosition {
+            title,
+            number,
+            total,
+        }),
+        _ => None,
+    };
+    TrackMeta::from_soundcloud(&job.track, set)
+}
+
 /// Spawn the queue task. Emits `Added` for every job received via `QueueCmd::Add`.
 pub fn spawn(
     cfg: Config,
@@ -117,14 +187,28 @@ pub fn spawn(
         .then(|| MusicBrainz::new(cfg.musicbrainz_contact.as_deref()).ok())
         .flatten()
         .map(Arc::new);
+    let prefetch = mb.as_ref().map(|m| Arc::new(MbPrefetch::new(m.clone())));
+    let prefetch_for_runner = prefetch.clone();
     let runner: Runner = Arc::new(move |job, progress| {
         let sc = sc.clone();
         let ffmpeg = ffmpeg.clone();
         let history = history.clone();
         let mb = mb.clone();
-        Box::pin(async move { run_job(&sc, mb.as_deref(), &ffmpeg, &history, job, progress).await })
+        let prefetch = prefetch_for_runner.clone();
+        Box::pin(async move {
+            run_job(
+                &sc,
+                mb.as_deref(),
+                prefetch.as_deref(),
+                &ffmpeg,
+                &history,
+                job,
+                progress,
+            )
+            .await
+        })
     });
-    spawn_with_runner(cfg.concurrency, runner, cmd_rx, ev_tx)
+    spawn_with_runner_and_prefetch(cfg.concurrency, runner, prefetch, cmd_rx, ev_tx)
 }
 
 /// The real job: build metadata (SoundCloud + MusicBrainz), fetch the stream URL,
@@ -132,48 +216,51 @@ pub fn spawn(
 async fn run_job(
     sc: &ScClient,
     mb: Option<&MusicBrainz>,
+    prefetch: Option<&MbPrefetch>,
     ffmpeg: &str,
-    history: &History,
+    history: &Arc<History>,
     job: Job,
     progress: ProgressFn,
 ) -> Result<HistoryEntry> {
-    let set = match (&job.album, job.track_no, job.track_total) {
-        (Some(title), Some(number), Some(total)) => Some(SetPosition {
-            title,
-            number,
-            total,
-        }),
-        _ => None,
-    };
-    let meta_sc = TrackMeta::from_soundcloud(&job.track, set);
+    let in_set = job.album.is_some() && job.track_no.is_some() && job.track_total.is_some();
+    let meta_sc = meta_from_job(&job);
+    let prefetched_handle = prefetch.and_then(|p| p.take(job.id));
 
-    // The signed stream URL first, then run the (rate-limited, ~1 req/s)
-    // MusicBrainz enrichment *concurrently* with the media download instead
-    // of serially before it: enrichment cannot fail the job (it returns the
-    // SoundCloud metadata unchanged on any problem) and only the tagging
-    // step below needs its result. Total job time becomes roughly
-    // max(enrich, download) instead of enrich + download.
+    // Fetch the signed stream URL first, then run MusicBrainz enrichment,
+    // cover art prefetch, and the media download *concurrently*.
     let stream = sc.stream_url(&job.track, job.format).await?;
     let convert_mp3 = job.format == FormatChoice::ConvertMp3;
     let ext = download::output_extension(stream.codec, convert_mp3);
 
     // Media temp file next to the target, unique per job (concurrent jobs may
-    // share an output stem).
+    // share an output stem). TempFileGuard ensures cleanup even if aborted.
     let mut media_name = job.out_stem.as_os_str().to_os_string();
-    media_name.push(format!(".media-{}.part", job.id));
-    let media_path = PathBuf::from(media_name);
+    media_name.push(format!(".media-{}-{}.part", std::process::id(), job.id));
+    let media_guard = download::TempFileGuard::new(PathBuf::from(media_name));
     let progress_media = progress.clone();
     let meta_fallback = meta_sc.clone();
     let track_for_enrich = job.track.clone();
+    let sc_cover = (ext != "opus").then(|| meta_sc.cover_url.clone()).flatten();
     let enrich_fut = async move {
+        if let Some(handle) = prefetched_handle
+            && let Ok(meta) = handle.await
+        {
+            return meta;
+        }
         match mb {
-            Some(mb) => mb.enrich(meta_sc, &track_for_enrich, set.is_some()).await.0,
+            Some(mb) => mb.enrich(meta_sc, &track_for_enrich, in_set).await.0,
             None => meta_fallback,
         }
     };
-    let download_fut =
-        download::fetch_media(&stream.url, &media_path, move |p| progress_media(p * 0.9));
-    let (meta, media_res) = tokio::join!(enrich_fut, download_fut);
+    let cover_fut = async move {
+        if let Some(url) = sc_cover {
+            download::prefetch_cover(&url).await;
+        }
+    };
+    let download_fut = download::fetch_media(&stream.url, media_guard.path(), move |p| {
+        progress_media(p * 0.9)
+    });
+    let (meta, media_res, ()) = tokio::join!(enrich_fut, download_fut, cover_fut);
     if let Err(e) = &media_res
         && std::env::var_os("SUPRPULL_DEBUG").is_some()
     {
@@ -186,7 +273,7 @@ async fn run_job(
 
     let spec = DownloadSpec {
         input_url: if local_media {
-            media_path.to_string_lossy().into_owned()
+            media_guard.path().to_string_lossy().into_owned()
         } else {
             stream.url.clone()
         },
@@ -208,7 +295,7 @@ async fn run_job(
         }
     })
     .await;
-    let _ = tokio::fs::remove_file(&media_path).await;
+    drop(media_guard);
     let path = path?;
     let entry = HistoryEntry {
         time: chrono::Utc::now(),
@@ -219,13 +306,19 @@ async fn run_job(
         format: if ext == "m4a" { "aac" } else { ext }.to_string(),
     };
     // A failing history write must not turn a finished download into a failure.
-    let _ = history.append(&entry);
+    let history = history.clone();
+    let entry_clone = entry.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = history.append(&entry_clone);
+    })
+    .await;
     Ok(entry)
 }
 
 struct Scheduler {
     concurrency: usize,
     runner: Runner,
+    prefetch: Option<Arc<MbPrefetch>>,
     ev_tx: UnboundedSender<QueueEvent>,
     done_tx: UnboundedSender<Internal>,
     jobs: HashMap<JobId, Job>,
@@ -256,6 +349,9 @@ impl Scheduler {
                         continue;
                     }
                     job.status = JobStatus::Queued;
+                    if let Some(p) = &self.prefetch {
+                        p.enqueue(&job);
+                    }
                     self.emit(QueueEvent::Added(job.clone()));
                     self.pending.push_back(job.id);
                     self.jobs.insert(job.id, job);
@@ -264,6 +360,9 @@ impl Scheduler {
             QueueCmd::Remove(id) => {
                 if self.jobs.remove(&id).is_none() {
                     return;
+                }
+                if let Some(p) = &self.prefetch {
+                    p.cancel(id);
                 }
                 if let Some(h) = self.running.remove(&id) {
                     // Dropping the future kills ffmpeg (kill_on_drop).
@@ -347,9 +446,20 @@ impl Scheduler {
     }
 }
 
+#[cfg(test)]
 fn spawn_with_runner(
     concurrency: usize,
     runner: Runner,
+    cmd_rx: UnboundedReceiver<QueueCmd>,
+    ev_tx: UnboundedSender<QueueEvent>,
+) -> JoinHandle<()> {
+    spawn_with_runner_and_prefetch(concurrency, runner, None, cmd_rx, ev_tx)
+}
+
+fn spawn_with_runner_and_prefetch(
+    concurrency: usize,
+    runner: Runner,
+    prefetch: Option<Arc<MbPrefetch>>,
     mut cmd_rx: UnboundedReceiver<QueueCmd>,
     ev_tx: UnboundedSender<QueueEvent>,
 ) -> JoinHandle<()> {
@@ -357,6 +467,7 @@ fn spawn_with_runner(
     let mut s = Scheduler {
         concurrency: concurrency.max(1),
         runner,
+        prefetch,
         ev_tx,
         done_tx,
         jobs: HashMap::new(),
@@ -377,6 +488,9 @@ fn spawn_with_runner(
                 },
             }
             s.schedule();
+        }
+        if let Some(p) = &s.prefetch {
+            p.cancel_all();
         }
         for (_, h) in s.running.drain() {
             h.abort();

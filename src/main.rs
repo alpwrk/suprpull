@@ -114,7 +114,7 @@ async fn run_cli(args: &[String]) -> Result<()> {
     let mut out_dir: Option<std::path::PathBuf> = None;
     let mut format: Option<FormatChoice> = None;
     let mut concurrency: Option<usize> = None;
-    let mut metadata_lookup = true;
+    let mut no_metadata = false;
     let mut i = 0;
     while i < args.len() {
         let take = |i: &mut usize| -> Result<String> {
@@ -142,7 +142,7 @@ async fn run_cli(args: &[String]) -> Result<()> {
                 let v = take(&mut i)?;
                 concurrency = Some(v.parse().context("--concurrency needs a number")?);
             }
-            "--no-metadata" => metadata_lookup = false,
+            "--no-metadata" => no_metadata = true,
             other if other.starts_with("--") => anyhow::bail!("unknown option {other:?}\n{USAGE}"),
             other => {
                 if url.is_some() {
@@ -166,7 +166,9 @@ async fn run_cli(args: &[String]) -> Result<()> {
     if let Some(c) = concurrency {
         cfg.concurrency = c.clamp(1, 8);
     }
-    cfg.metadata_lookup = metadata_lookup;
+    if no_metadata {
+        cfg.metadata_lookup = false;
+    }
     check_ffmpeg(&cfg.ffmpeg_path)?;
 
     let sc = Arc::new(ScClient::new()?);

@@ -74,11 +74,71 @@ loopback integration test covers ranged and non-ranged progressive fetches
 (`cargo test -- --ignored fetch_media_loopback`), and the existing
 real-ffmpeg tests still pass.
 
+## Round 2 optimizations (multi-TCP HTTP/1.1, out-of-order fetch, hedging, prefetch)
+
+Measured 2026-12-10 on the same playlist (<https://soundcloud.com/kwjb/sets/war>,
+11 tracks, 48,457,267 bytes) in interleaved A/B rounds comparing the Round 1
+build (`before`) against Round 2 (`after`):
+
+### What changed
+
+- **Multi-TCP persistent HTTP/1.1 media pool**: with a single `reqwest::Client`
+  negotiating HTTP/2, all concurrent segment fetches multiplexed onto one TCP
+  connection that CloudFront throttled to ~1.8–2.2 MB/s. Switching `MEDIA_HTTP`
+  to `http1_only()` with `tcp_nodelay(true)`, `no_gzip()`, and a 64-socket
+  keep-alive pool gives each concurrent segment its own warm TCP socket
+  (default `SUPRPULL_SEGMENT_CONCURRENCY=16`, clamped 1–64, bounded globally
+  at 64).
+- **Out-of-order fetch + bounded reorder buffer**: replaced `buffered()` with
+  `buffer_unordered()` + a `BTreeMap` reorder buffer and sliding-window
+  semaphore + 256 KiB `BufWriter`, eliminating head-of-line blocking when a
+  single segment stalls while keeping memory strictly `O(concurrency)`.
+- **Tail-latency hedging (backup requests)**: tracks a global EWMA of segment
+  latency; if a segment exceeds `3× EWMA` (clamped 1.2–6.0 s), a bounded backup
+  request (`MAX_HEDGED_INFLIGHT = 4`) races on another keep-alive socket and
+  cancels the slower one (`SUPRPULL_NO_HEDGE=1` disables).
+- **Zero-waste progressive probe**: probes progressive URLs with
+  `Range: bytes=0-65535` and writes the initial 64 KiB immediately instead of
+  discarding a 1-byte probe.
+- **Zero-RTT `client_id` cache**: trusts the cached `client_id` immediately on
+  startup (falling back to concurrent JS bundle scraping only on cache miss or
+  401/403), cutting `resolve` nearly in half.
+- **Queue-ahead MusicBrainz prefetch + non-blocking slot reservation + query
+  cache**: reserves 1 req/s rate-limit slots without holding the mutex across
+  HTTP I/O or 503 backoffs, and prefetches metadata for queued playlist tracks
+  continuously so MusicBrainz runs at full 1 req/s etiquette overlap instead of
+  idling between jobs.
+- **Concurrent deduplicated cover prefetch**: warms artwork concurrently with
+  `fetch_media` using an in-flight `OnceCell` cache so concurrent tracks share
+  one cover download.
+
+### Interleaved A/B results (seconds; lower is better)
+
+Default settings (`metadata_lookup = true`, `concurrency = 3`):
+
+| round | before (resolve / download / total) | after (resolve / download / total) |
+|---|---|---|
+| round 1 | 1.13s / 31.60s / 32.73s (1.53 MB/s) | 0.61s / 21.38s / 21.99s (2.27 MB/s) |
+| round 2 | 0.84s / 40.85s / 41.70s (1.19 MB/s) | 0.76s / 25.58s / 26.35s (1.89 MB/s) |
+| mean | 0.99s / 36.23s / 37.22s | 0.69s / 23.48s / 24.17s (**1.54× faster**) |
+
+`--no-metadata` (`concurrency = 3`):
+
+| round | before (resolve / download / total) | after (resolve / download / total) |
+|---|---|---|
+| round 1 | 1.11s / 17.27s / 18.38s (2.81 MB/s) | 0.63s / 13.94s / 14.57s (3.48 MB/s) |
+| round 2 | 1.79s / 13.14s / 14.92s (3.69 MB/s) | 0.56s / 13.05s / 13.61s (3.71 MB/s) |
+| mean | 1.45s / 15.21s / 16.65s | 0.60s / 13.50s / 14.09s (**1.18× total**, **2.4× faster resolve**) |
+
+All 11 output `.m4a` files matched byte-for-byte in size and filename between
+before and after builds.
+
 ## Reproducing
 
 ```sh
 cargo build --release
-./target/release/suprpull --cli https://soundcloud.com/kwjb/sets/war --out /tmp/opencode/suprpull-demo
+./target/release/suprpull --cli https://soundcloud.com/kwjb/sets/war --out /tmp/suprpull-demo
 # variants: --no-metadata, --concurrency 1, --format convert_mp3,
-#           SUPRPULL_SEGMENT_CONCURRENCY=16, SUPRPULL_DEBUG=1 (prints fallbacks)
+#           SUPRPULL_SEGMENT_CONCURRENCY=32, SUPRPULL_NO_HEDGE=1,
+#           SUPRPULL_HTTP2=1, SUPRPULL_DEBUG=1 (prints fallbacks)
 ```

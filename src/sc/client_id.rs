@@ -4,7 +4,8 @@
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
+use futures::StreamExt;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +13,10 @@ use serde::{Deserialize, Serialize};
 pub const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 
 const HOMEPAGE: &str = "https://soundcloud.com/";
+/// Safety cap for homepage HTML / JS bundle downloads.
+const MAX_SCRAPE_BYTES: usize = 16 * 1024 * 1024;
+/// Number of JS bundles fetched concurrently when scraping a fresh client_id.
+const SCRAPE_CONCURRENCY: usize = 4;
 
 static SCRIPT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"<script\b[^>]*?\bsrc="(https://a-v2\.sndcdn\.com/assets/[^"]+\.js)""#)
@@ -51,8 +56,12 @@ async fn write_cache(entry: &CachedId) -> Result<()> {
     Ok(())
 }
 
+fn is_valid_client_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 async fn fetch_text(http: &reqwest::Client, url: &str) -> Result<String> {
-    let resp = http
+    let mut resp = http
         .get(url)
         .header(reqwest::header::USER_AGENT, USER_AGENT)
         .send()
@@ -60,24 +69,31 @@ async fn fetch_text(http: &reqwest::Client, url: &str) -> Result<String> {
         .with_context(|| format!("request to {url} failed"))?
         .error_for_status()
         .with_context(|| format!("request to {url} failed"))?;
-    Ok(resp.text().await?)
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if bytes.len() + chunk.len() > MAX_SCRAPE_BYTES {
+            bail!("response from {url} exceeds size cap");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).with_context(|| format!("non-UTF-8 response from {url}"))
 }
 
-/// Return a valid client_id, using the cache unless `force_refresh` is set
-/// or the `__sc_version` on the homepage changed.
+/// Return a valid client_id. Uses the local cache immediately when available
+/// (avoiding a homepage round-trip on every start); callers pass
+/// `force_refresh = true` if the API rejects the cached ID with 401/403.
 pub async fn get_client_id(http: &reqwest::Client, force_refresh: bool) -> Result<String> {
-    let cached = read_cache().await;
+    if !force_refresh
+        && let Some(c) = read_cache().await
+        && is_valid_client_id(&c.client_id)
+    {
+        return Ok(c.client_id);
+    }
+
     let html = fetch_text(http, HOMEPAGE)
         .await
         .context("could not load the soundcloud.com homepage")?;
     let version = extract_sc_version(&html);
-
-    if !force_refresh
-        && let Some(c) = &cached
-        && c.sc_version == version
-    {
-        return Ok(c.client_id.clone());
-    }
 
     let scripts = extract_script_urls(&html);
     if scripts.is_empty() {
@@ -85,11 +101,16 @@ pub async fn get_client_id(http: &reqwest::Client, force_refresh: bool) -> Resul
             "no script bundles found on the soundcloud.com homepage"
         ));
     }
-    for url in scripts.iter().rev() {
-        let Ok(js) = fetch_text(http, url).await else {
-            continue;
-        };
-        if let Some(id) = extract_client_id(&js) {
+    // SoundCloud usually places client_id in one of the last bundles; fetch
+    // batches concurrently in reverse order and return as soon as one matches.
+    let mut fetches = futures::stream::iter(scripts.into_iter().rev())
+        .map(|url| async move {
+            let js = fetch_text(http, &url).await.ok()?;
+            extract_client_id(&js)
+        })
+        .buffered(SCRAPE_CONCURRENCY);
+    while let Some(found) = fetches.next().await {
+        if let Some(id) = found {
             let entry = CachedId {
                 client_id: id.clone(),
                 sc_version: version,
@@ -191,5 +212,8 @@ mod tests {
             None
         );
         assert_eq!(extract_client_id(r#"client_id:e.clientId"#), None);
+        assert!(is_valid_client_id("ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"));
+        assert!(!is_valid_client_id("short"));
+        assert!(!is_valid_client_id("ABCDEFGHIJKLMNOPQRSTUVWXYZ01234!"));
     }
 }

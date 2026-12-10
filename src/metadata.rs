@@ -1,6 +1,7 @@
 //! Track metadata: built from SoundCloud's own fields and, when the match is
 //! certain, enriched from MusicBrainz (+ cover from the Cover Art Archive).
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -428,11 +429,17 @@ fn lucene_phrase(s: &str) -> String {
 
 // ---------------------------------------------------------------- client
 
+/// Max cached MusicBrainz search queries in memory.
+const MB_CACHE_MAX: usize = 256;
+
 /// Rate-limited MusicBrainz + Cover Art Archive client. Share one instance.
 pub struct MusicBrainz {
     http: reqwest::Client,
-    /// Time of the last request; held across a request so calls are serialized.
-    last: Mutex<Option<Instant>>,
+    /// Earliest instant at which the next request may fire; lock is only held
+    /// long enough to reserve a slot, never across network I/O.
+    next_slot: Mutex<Instant>,
+    /// Bounded in-memory cache of query -> recordings (also caches misses).
+    cache: Mutex<HashMap<String, Vec<Recording>>>,
 }
 
 impl MusicBrainz {
@@ -443,23 +450,48 @@ impl MusicBrainz {
         };
         let http = reqwest::Client::builder()
             .user_agent(ua)
+            .tcp_nodelay(true)
+            .http2_adaptive_window(true)
             .timeout(Duration::from_secs(15))
             .build()
             .context("could not build MusicBrainz HTTP client")?;
         Ok(Self {
             http,
-            last: Mutex::new(None),
+            next_slot: Mutex::new(Instant::now()),
+            cache: Mutex::new(HashMap::new()),
         })
     }
 
+    /// Reserve the next rate-limited request slot without holding the lock
+    /// while sleeping or performing network I/O.
+    async fn wait_slot(&self) {
+        let slot = {
+            let mut next = self.next_slot.lock().await;
+            let now = Instant::now();
+            let slot = (*next).max(now);
+            *next = slot + MB_INTERVAL;
+            slot
+        };
+        let now = Instant::now();
+        if slot > now {
+            tokio::time::sleep(slot - now).await;
+        }
+    }
+
+    async fn push_backoff(&self, delay: Duration) {
+        let mut next = self.next_slot.lock().await;
+        let target = Instant::now() + delay;
+        if *next < target {
+            *next = target;
+        }
+    }
+
     async fn search(&self, query: &str) -> Result<Vec<Recording>> {
-        let mut last = self.last.lock().await;
+        if let Some(hit) = self.cache.lock().await.get(query).cloned() {
+            return Ok(hit);
+        }
         for attempt in 0..3 {
-            if let Some(t) = *last {
-                let wait = MB_INTERVAL.saturating_sub(t.elapsed());
-                tokio::time::sleep(wait).await;
-            }
-            *last = Some(Instant::now());
+            self.wait_slot().await;
             let resp = self
                 .http
                 .get(format!("{MB_API}/recording"))
@@ -469,14 +501,21 @@ impl MusicBrainz {
                 .context("MusicBrainz request failed")?;
             let status = resp.status();
             if status == reqwest::StatusCode::SERVICE_UNAVAILABLE && attempt < 2 {
-                // "server is busy" / rate limited: back off and retry.
-                tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
+                // "server is busy" / rate limited: push the shared schedule back and retry.
+                let delay = Duration::from_secs(2 << attempt);
+                self.push_backoff(delay).await;
+                tokio::time::sleep(delay).await;
                 continue;
             }
             if !status.is_success() {
                 bail!("MusicBrainz returned HTTP {status}");
             }
             let body: SearchResponse = resp.json().await.context("invalid MusicBrainz response")?;
+            let mut cache = self.cache.lock().await;
+            if cache.len() >= MB_CACHE_MAX {
+                cache.clear();
+            }
+            cache.insert(query.to_string(), body.recordings.clone());
             return Ok(body.recordings);
         }
         bail!("MusicBrainz is busy")

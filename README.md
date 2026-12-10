@@ -48,10 +48,13 @@ suprpull --cli <url> [--out DIR] [--format best|aac|opus|mp3|convert_mp3]
                      [--concurrency N] [--no-metadata]
 ```
 
-`SUPRPULL_SEGMENT_CONCURRENCY` (1–32, default 8) tunes how many HLS
-segments / file chunks of one track are fetched in parallel; `SUPRPULL_DEBUG=1`
-prints when a track falls back to the plain ffmpeg fetch. See
-[BENCHMARKS.md](BENCHMARKS.md) for before/after measurements.
+`SUPRPULL_SEGMENT_CONCURRENCY` (1–64, default 16) tunes how many HLS
+segments / file chunks of one track are fetched in parallel over persistent
+HTTP/1.1 connections (up to 64 globally); `SUPRPULL_NO_HEDGE=1` disables
+tail-latency backup requests; `SUPRPULL_HTTP2=1` switches the media pool back
+to HTTP/2; `SUPRPULL_DEBUG=1` prints when a track falls back to the plain
+ffmpeg fetch. See [BENCHMARKS.md](BENCHMARKS.md) for before/after
+measurements.
 
 | Key | Action |
 |---|---|
