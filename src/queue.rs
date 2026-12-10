@@ -1,6 +1,7 @@
 //! Download queue: limits concurrency, runs jobs, writes history, emits events.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -144,17 +145,47 @@ async fn run_job(
         }),
         _ => None,
     };
-    let mut meta = TrackMeta::from_soundcloud(&job.track, set);
-    if let Some(mb) = mb {
-        // Done before requesting the stream URL, which is signed and short-lived.
-        meta = mb.enrich(meta, &job.track, set.is_some()).await.0;
-    }
+    let meta_sc = TrackMeta::from_soundcloud(&job.track, set);
 
+    // The signed stream URL first, then run the (rate-limited, ~1 req/s)
+    // MusicBrainz enrichment *concurrently* with the media download instead
+    // of serially before it: enrichment cannot fail the job (it returns the
+    // SoundCloud metadata unchanged on any problem) and only the tagging
+    // step below needs its result. Total job time becomes roughly
+    // max(enrich, download) instead of enrich + download.
     let stream = sc.stream_url(&job.track, job.format).await?;
     let convert_mp3 = job.format == FormatChoice::ConvertMp3;
     let ext = download::output_extension(stream.codec, convert_mp3);
+
+    // Media temp file next to the target, unique per job (concurrent jobs may
+    // share an output stem).
+    let mut media_name = job.out_stem.as_os_str().to_os_string();
+    media_name.push(format!(".media-{}.part", job.id));
+    let media_path = PathBuf::from(media_name);
+    let progress_media = progress.clone();
+    let meta_fallback = meta_sc.clone();
+    let track_for_enrich = job.track.clone();
+    let enrich_fut = async move {
+        match mb {
+            Some(mb) => mb
+                .enrich(meta_sc, &track_for_enrich, set.is_some())
+                .await
+                .0,
+            None => meta_fallback,
+        }
+    };
+    let download_fut = download::fetch_media(&stream.url, &media_path, move |p| {
+        progress_media(p * 0.9)
+    });
+    let (meta, media_res) = tokio::join!(enrich_fut, download_fut);
+    let local_media = media_res.is_ok();
+
     let spec = DownloadSpec {
-        input_url: stream.url,
+        input_url: if local_media {
+            media_path.to_string_lossy().into_owned()
+        } else {
+            stream.url.clone()
+        },
         codec: stream.codec,
         convert_mp3,
         cover_url: meta.cover_url.clone(),
@@ -162,7 +193,19 @@ async fn run_job(
         duration_ms: job.track.duration,
         out_stem: job.out_stem.clone(),
     };
-    let path = download::run(&spec, ffmpeg, move |p| progress(p)).await?;
+    // Local remux is fast; give it the last 10%. On the fallback path media
+    // progress was only the failed attempt, so report ffmpeg's own progress.
+    let progress_remux = progress.clone();
+    let path = download::run(&spec, ffmpeg, move |p| {
+        if local_media {
+            progress_remux(0.9 + 0.1 * p)
+        } else {
+            progress_remux(p)
+        }
+    })
+    .await;
+    let _ = tokio::fs::remove_file(&media_path).await;
+    let path = path?;
     let entry = HistoryEntry {
         time: chrono::Utc::now(),
         title: meta.title,

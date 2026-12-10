@@ -1,12 +1,18 @@
-//! Runs ffmpeg to fetch a stream (HLS or progressive) into a tagged audio file.
+//! Fetches a stream (HLS segments / progressive file) — in parallel where the
+//! server allows it — and lets ffmpeg remux/tag the local result. Falls back
+//! to letting ffmpeg fetch over the network when the fast path cannot be used.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use futures::StreamExt;
 use regex::Regex;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use reqwest::Url;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::types::Codec;
@@ -70,6 +76,9 @@ pub fn build_ffmpeg_args(spec: &DownloadSpec, out_path: &Path) -> Vec<String> {
             "1",
             "-reconnect_delay_max",
             "5",
+            // Abort a connection that stalls completely instead of hanging forever.
+            "-rw_timeout",
+            "20000000",
         ]);
     }
     push(&["-i", &spec.input_url]);
@@ -274,26 +283,386 @@ fn image_extension(data: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Successfully fetched artwork by URL. Every track of a set usually shares one
+/// cover, so caching avoids re-downloading it per track. Bounded: cleared whole
+/// once it grows past the entry limit (covers are ~100 KB each).
+static COVER_CACHE: LazyLock<Mutex<HashMap<String, (Arc<Vec<u8>>, &'static str)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+const COVER_CACHE_MAX: usize = 64;
+
 /// Download artwork next to `part` (`<part>.cover.<ext>`). `None` if it is missing,
 /// too large or not an image; the download then simply goes on without a cover.
+/// Only successful fetches are cached (failures may be transient).
 async fn fetch_cover(url: &str, part: &Path) -> Option<PathBuf> {
-    let resp = COVER_HTTP
+    let hit = COVER_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get(url)
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
-    let data = resp.bytes().await.ok()?;
-    if data.len() > MAX_COVER_BYTES {
-        return None;
-    }
-    let ext = image_extension(&data)?;
+        .cloned();
+    let (data, ext) = match hit {
+        Some(v) => v,
+        None => {
+            let resp = COVER_HTTP.get(url).send().await.ok()?.error_for_status().ok()?;
+            let data = resp.bytes().await.ok()?;
+            if data.len() > MAX_COVER_BYTES {
+                return None;
+            }
+            let ext = image_extension(&data)?;
+            let data = Arc::new(data.to_vec());
+            let mut cache = COVER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= COVER_CACHE_MAX {
+                cache.clear();
+            }
+            cache.insert(url.to_string(), (data.clone(), ext));
+            (data, ext)
+        }
+    };
     let mut name = part.as_os_str().to_os_string();
     name.push(format!(".cover.{ext}"));
     let path = PathBuf::from(name);
-    tokio::fs::write(&path, &data).await.ok()?;
+    tokio::fs::write(&path, &*data).await.ok()?;
     Some(path)
+}
+
+// ---------------------------------------------------------------- fast fetch
+//
+// ffmpeg's HLS demuxer fetches segments (and progressive files) sequentially
+// over one connection, which caps a track at roughly one throttled connection's
+// throughput. SoundCloud's CDN serves full segments and byte ranges, so we
+// fetch them concurrently (bounded) and write them to a local file in order;
+// ffmpeg then only remuxes/tags locally. Anything we do not recognise
+// (encrypted/master playlists, byte-range segments, no Range support, a
+// different host, ...) is an error here and the caller falls back to the
+// original ffmpeg-network path — the fast path must never produce a file the
+// slow path would not have produced.
+
+/// Per-request timeout for one segment/chunk.
+const SEGMENT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Retries per segment/chunk (with short backoff) before giving up to the fallback.
+const SEGMENT_ATTEMPTS: usize = 3;
+/// Hard caps so a hostile/broken playlist cannot fill the disk.
+const MAX_MEDIA_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_HLS_PARTS: usize = 20_000;
+const MAX_PLAYLIST_BYTES: usize = 64 * 1024 * 1024;
+
+/// Parallelism per track for segments/chunks. Overridable for benchmarking via
+/// `SUPRPULL_SEGMENT_CONCURRENCY` (clamped 1..=32); default 8 — with the queue's
+/// 3 parallel downloads that is at most ~24 concurrent CDN connections.
+fn segment_concurrency() -> usize {
+    std::env::var("SUPRPULL_SEGMENT_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8)
+        .clamp(1, 32)
+}
+
+static MEDIA_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent(crate::sc::client_id::USER_AGENT)
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .connect_timeout(Duration::from_secs(10))
+        // No total timeout: a whole track may legitimately take longer. Each
+        // segment/chunk request carries its own timeout.
+        .build()
+        .unwrap_or_default()
+});
+
+/// Parts of a simple VOD HLS playlist: optional fMP4 init segment + media segments,
+/// concatenated in order they form the media file ffmpeg would demux.
+#[derive(Debug, PartialEq)]
+struct HlsParts {
+    init: Option<String>,
+    segments: Vec<String>,
+}
+
+/// Parse a media playlist. `Err` for anything outside the simple shape
+/// (master playlist, encryption, byte-range segments, missing init URI, ...):
+/// the caller then falls back to ffmpeg. Segment URLs must be https and on the
+/// playlist's own host (SoundCloud's signed playlists satisfy both).
+fn parse_hls_playlist(text: &str, base: &Url) -> Result<HlsParts> {
+    let host = base.host_str().context("playlist URL without host")?;
+    let resolve = |uri: &str| -> Result<String> {
+        let u = base.join(uri).context("invalid segment URL in playlist")?;
+        if u.scheme() != "https" || u.host_str() != Some(host) {
+            bail!("segment URL outside the playlist host");
+        }
+        Ok(u.to_string())
+    };
+    let mut parts = HlsParts {
+        init: None,
+        segments: Vec::new(),
+    };
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('#') {
+            if rest.starts_with("EXT-X-STREAM-INF")
+                || rest.starts_with("EXT-X-KEY")
+                || rest.starts_with("EXT-X-BYTERANGE")
+                || rest.starts_with("EXT-X-DISCONTINUITY")
+            {
+                bail!("unsupported HLS feature: {}", rest.split(':').next().unwrap_or(rest));
+            }
+            if let Some(map) = rest.strip_prefix("EXT-X-MAP:") {
+                let uri = map
+                    .split("URI=\"")
+                    .nth(1)
+                    .and_then(|s| s.split('"').next())
+                    .context("EXT-X-MAP without URI")?;
+                parts.init = Some(resolve(uri)?);
+            }
+            continue;
+        }
+        parts.segments.push(resolve(line)?);
+        if parts.segments.len() > MAX_HLS_PARTS {
+            bail!("playlist has too many segments");
+        }
+    }
+    if parts.segments.is_empty() {
+        bail!("playlist has no segments");
+    }
+    Ok(parts)
+}
+
+/// Parse `Content-Range: bytes <start>-<end>/<total>` (total may be `*` -> None).
+fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = v.trim().strip_prefix("bytes ")?.trim();
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    Some((
+        start.trim().parse().ok()?,
+        end.trim().parse().ok()?,
+        total.trim().parse().ok(),
+    ))
+}
+
+/// GET one part with retries; verifies status and (for ranged) the exact span.
+async fn fetch_part(
+    url: &str,
+    range: Option<(u64, u64)>,
+) -> Result<(Vec<u8>, Option<u64>)> {
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 0..SEGMENT_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(200 << attempt)).await;
+        }
+        let mut req = MEDIA_HTTP.get(url).timeout(SEGMENT_TIMEOUT);
+        if let Some((s, e)) = range {
+            req = req.header(reqwest::header::RANGE, format!("bytes={s}-{e}"));
+        }
+        let res: Result<(Vec<u8>, Option<u64>)> = async {
+            let resp = req.send().await?.error_for_status()?;
+            let total = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range)
+                .map(|(_, _, t)| t)
+                .flatten();
+            if let Some((s, e)) = range {
+                if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                    bail!("server ignored Range request (HTTP {})", resp.status());
+                }
+                let cr = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range)
+                    .context("missing/invalid Content-Range")?;
+                if (cr.0, cr.1) != (s, e) {
+                    bail!("Content-Range mismatch: got {}-{}, wanted {s}-{e}", cr.0, cr.1);
+                }
+            }
+            Ok((resp.bytes().await?.to_vec(), total))
+        }
+        .await;
+        match res {
+            Ok(v) => {
+                if let Some((s, e)) = range
+                    && v.0.len() as u64 != e + 1 - s
+                {
+                    last_err = Some(anyhow::anyhow!("short ranged response"));
+                    continue;
+                }
+                return Ok(v);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("segment fetch failed")))
+}
+
+/// Download `url` (HLS playlist or progressive file) to `dest`, fetching
+/// segments/chunks concurrently but writing strictly in order (bounded memory:
+/// at most `segment_concurrency()` parts in flight). On any error `dest` is
+/// removed and the caller is expected to fall back to ffmpeg over the network.
+pub async fn fetch_media(
+    url: &str,
+    dest: &Path,
+    progress: impl Fn(f32) + Send,
+) -> Result<()> {
+    if !is_network(url) {
+        bail!("not a network URL");
+    }
+    let result = fetch_media_inner(url, dest, &progress).await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(dest).await;
+    }
+    progress(1.0);
+    result
+}
+
+async fn fetch_media_inner(
+    url: &str,
+    dest: &Path,
+    progress: &(impl Fn(f32) + Send),
+) -> Result<()> {
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    // HEAD first: learn type/length/range-support without downloading a body
+    // we would only throw away. If HEAD is refused we bail to the fallback.
+    let head = MEDIA_HTTP
+        .head(url)
+        .timeout(SEGMENT_TIMEOUT)
+        .send()
+        .await?
+        .error_for_status()?;
+    let final_url = head.url().clone();
+    let ctype = head
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let looks_hls = ctype.contains("mpegurl")
+        || final_url.path().to_ascii_lowercase().ends_with(".m3u8");
+    if looks_hls {
+        let resp = MEDIA_HTTP
+            .get(final_url.clone())
+            .timeout(SEGMENT_TIMEOUT)
+            .send()
+            .await?
+            .error_for_status()?;
+        let bytes = resp.bytes().await?;
+        if bytes.len() > MAX_PLAYLIST_BYTES {
+            bail!("playlist too large");
+        }
+        let text = String::from_utf8(bytes.to_vec()).context("playlist is not text")?;
+        return fetch_hls(&text, &final_url, dest, progress).await;
+    }
+    let accepts_ranges = head
+        .headers()
+        .get(reqwest::header::ACCEPT_RANGES)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("bytes"));
+    fetch_progressive(url, accepts_ranges, head.content_length(), dest, progress).await
+}
+
+async fn fetch_hls(
+    text: &str,
+    base: &Url,
+    dest: &Path,
+    progress: &(impl Fn(f32) + Send),
+) -> Result<()> {
+    let parts = parse_hls_playlist(text, base)?;
+    let mut urls: Vec<String> = Vec::with_capacity(parts.segments.len() + 1);
+    if let Some(init) = &parts.init {
+        urls.push(init.clone());
+    }
+    urls.extend(parts.segments);
+    let total = urls.len() as f32;
+
+    let mut file = tokio::fs::File::create(dest).await?;
+    let mut written: u64 = 0;
+    let mut inflight = futures::stream::iter(urls)
+        .map(|u| async move { fetch_part(&u, None).await.map(|(b, _)| b) })
+        .buffered(segment_concurrency());
+    let mut done = 0usize;
+    while let Some(part) = inflight.next().await {
+        let data = part?;
+        written += data.len() as u64;
+        if written > MAX_MEDIA_BYTES {
+            bail!("media exceeds size cap");
+        }
+        file.write_all(&data).await?;
+        done += 1;
+        progress(done as f32 / total);
+    }
+    file.flush().await?;
+    Ok(())
+}
+
+async fn fetch_progressive(
+    url: &str,
+    accepts_ranges: bool,
+    len: Option<u64>,
+    dest: &Path,
+    progress: &(impl Fn(f32) + Send),
+) -> Result<()> {
+    match (accepts_ranges, len) {
+        (true, Some(total)) if total > 0 && total <= MAX_MEDIA_BYTES => {
+            let url = url.to_string();
+            let conc = segment_concurrency();
+            let n_chunks = conc.min(((total - 1) / (1024 * 1024) + 1) as usize).max(1);
+            let chunk = total.div_ceil(n_chunks as u64).max(1);
+            let ranges: Vec<(u64, u64)> = (0..n_chunks)
+                .map(|i| (i as u64 * chunk, ((i as u64 + 1) * chunk - 1).min(total - 1)))
+                .filter(|(s, e)| s <= e)
+                .collect();
+            let mut file = tokio::fs::File::create(dest).await?;
+            let mut written: u64 = 0;
+            let mut inflight = futures::stream::iter(ranges)
+                .map(|(s, e)| {
+                    let url = url.clone();
+                    async move {
+                        let (b, t) = fetch_part(&url, Some((s, e))).await?;
+                        if t.is_some_and(|t| t != total) {
+                            bail!("total size changed between chunks");
+                        }
+                        Ok::<Vec<u8>, anyhow::Error>(b)
+                    }
+                })
+                .buffered(conc);
+            while let Some(part) = inflight.next().await {
+                let data = part?;
+                file.write_all(&data).await?;
+                written += data.len() as u64;
+                progress(written as f32 / total as f32);
+            }
+            file.flush().await?;
+            if written != total {
+                bail!("downloaded {written} of {total} bytes");
+            }
+            Ok(())
+        }
+        (_, Some(total)) if total <= MAX_MEDIA_BYTES => {
+            // No Range support: one streamed download (still frees ffmpeg from
+            // the network path and honours the size cap while streaming).
+            let mut file = tokio::fs::File::create(dest).await?;
+            let mut resp = MEDIA_HTTP
+                .get(url)
+                // Total-body timeout (not per-segment): this is one whole file.
+                .timeout(Duration::from_secs(600))
+                .send()
+                .await?
+                .error_for_status()?;
+            let mut written: u64 = 0;
+            while let Some(chunk) = resp.chunk().await? {
+                written += chunk.len() as u64;
+                if written > MAX_MEDIA_BYTES {
+                    bail!("media exceeds size cap");
+                }
+                file.write_all(&chunk).await?;
+                progress(written as f32 / total as f32);
+            }
+            file.flush().await?;
+            Ok(())
+        }
+        _ => bail!("unsupported progressive response (no usable length)"),
+    }
 }
 
 pub async fn run(
@@ -490,6 +859,46 @@ mod tests {
         assert_eq!(unique_path(&stem, "mp3"), dir.join("A - B (1).mp3"));
         std::fs::write(dir.join("A - B (1).mp3"), b"").unwrap();
         assert_eq!(unique_path(&stem, "mp3"), dir.join("A - B (2).mp3"));
+    }
+
+    #[test]
+    fn hls_playlist_parsing() {
+        let base: Url = "https://cdn.example.com/a/b/playlist.m3u8?sig=1".parse().unwrap();
+        let text = "#EXTM3U\n#EXT-X-VERSION:7\n\
+            #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:10,\nseg0.m4s\n\
+            #EXTINF:10,\nhttps://cdn.example.com/a/b/seg1.m4s?x=2\n#EXT-X-ENDLIST\n";
+        let p = parse_hls_playlist(text, &base).unwrap();
+        assert_eq!(
+            p.init.as_deref(),
+            Some("https://cdn.example.com/a/b/init.mp4")
+        );
+        assert_eq!(p.segments.len(), 2);
+        assert_eq!(p.segments[0], "https://cdn.example.com/a/b/seg0.m4s");
+        assert_eq!(p.segments[1], "https://cdn.example.com/a/b/seg1.m4s?x=2");
+
+        // Anything unusual must fall back to ffmpeg, not be half-parsed.
+        for bad in [
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\nseg.m4s\n",
+            "#EXTM3U\n#EXT-X-BYTERANGE:100@0\nseg.m4s\n",
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n",
+            "#EXTM3U\n#EXT-X-DISCONTINUITY\nseg.m4s\n",
+            "#EXTM3U\nhttps://other.example.com/seg.m4s\n",
+            "#EXTM3U\nhttp://cdn.example.com/seg.m4s\n",
+            "#EXTM3U\n#EXT-X-ENDLIST\n",
+        ] {
+            assert!(parse_hls_playlist(bad, &base).is_err(), "accepted: {bad}");
+        }
+    }
+
+    #[test]
+    fn content_range_parsing() {
+        assert_eq!(
+            parse_content_range("bytes 0-99/202200"),
+            Some((0, 99, Some(202200)))
+        );
+        assert_eq!(parse_content_range("bytes 5-5/*"), Some((5, 5, None)));
+        assert_eq!(parse_content_range("bytes abc"), None);
+        assert_eq!(parse_content_range("items 0-1/2"), None);
     }
 
     #[test]

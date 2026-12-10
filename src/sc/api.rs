@@ -157,18 +157,35 @@ impl ScClient {
                     .filter(|t| t.is_stub())
                     .map(|t| t.id)
                     .collect();
+                // Hydrate chunks concurrently (bounded, order preserved) instead
+                // of one round-trip per chunk for large sets.
                 let mut fetched = Vec::new();
-                for chunk in stub_ids.chunks(HYDRATE_CHUNK) {
-                    let ids = chunk
-                        .iter()
-                        .map(u64::to_string)
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let mut part: Vec<Track> = self
-                        .get_json(&format!("{API_BASE}/tracks"), &[("ids", &ids)])
-                        .await
-                        .context("could not load playlist tracks")?;
-                    fetched.append(&mut part);
+                {
+                    use futures::StreamExt;
+                    let chunks: Vec<String> = stub_ids
+                        .chunks(HYDRATE_CHUNK)
+                        .map(|chunk| {
+                            chunk
+                                .iter()
+                                .map(u64::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .collect();
+                    let mut inflight = futures::stream::iter(chunks)
+                        .map(|ids| async move {
+                            self.get_json::<Vec<Track>>(
+                                &format!("{API_BASE}/tracks"),
+                                &[("ids", &ids)],
+                            )
+                            .await
+                        })
+                        .buffered(4);
+                    while let Some(part) = inflight.next().await {
+                        let mut part =
+                            part.context("could not load playlist tracks")?;
+                        fetched.append(&mut part);
+                    }
                 }
                 let (tracks, skipped) = hydrate_and_split(pl.tracks, fetched);
                 let set_title = pl
